@@ -26,7 +26,7 @@ use turnkey_client::generated::{
     DeleteInvitationIntent, DeleteTvcDeploymentIntent, GetActivitiesRequest, GetActivityRequest,
     GetOrganizationRequest, GetOrganizationResponse, GetPoliciesRequest, GetTvcDeploymentRequest,
     GetUsersRequest, GetWhoamiRequest, InvitationParams, ListUserTagsRequest, RejectActivityIntent,
-    UpdateUserTagIntent,
+    TvcOperatorSetParams, UpdateUserTagIntent,
 };
 use turnkey_client::TurnkeyP256ApiKey;
 use turnkey_client::{TurnkeyClient, TurnkeyClientError, TurnkeySecp256k1ApiKey};
@@ -1112,6 +1112,129 @@ fn short_id(id: &str) -> &str {
     &id[..id.len().min(8)]
 }
 
+/// First and last 8 hex chars, enough to tell keys apart at a glance;
+/// `view-activity` prints the full key under `details`.
+fn short_key(key: &str) -> String {
+    if key.len() <= 20 {
+        return key.to_string();
+    }
+    format!("{}..{}", &key[..8], &key[key.len() - 8..])
+}
+
+/// Swaps each known user or tag id quoted in a TQL expression for its name,
+/// so `user.tags.contains('30ba…')` reads as `user.tags.contains(tag:'app-managers')`.
+fn name_ids_in_tql(expr: &str, names: &NameLookup) -> String {
+    let mut out = expr.to_string();
+    for (id, name) in &names.tag_names {
+        out = out.replace(&format!("'{id}'"), &format!("tag:'{name}'"));
+    }
+    for (id, name) in &names.user_names {
+        out = out.replace(&format!("'{id}'"), &format!("user:'{name}'"));
+    }
+    out
+}
+
+fn policy_summary(p: &CreatePolicyIntentV3, names: &NameLookup) -> String {
+    let mut out = format!("'{}' ({:?})", p.policy_name, p.effect);
+    if let Some(c) = &p.condition {
+        out.push_str(&format!(" when [{}]", name_ids_in_tql(c, names)));
+    }
+    if let Some(c) = &p.consensus {
+        out.push_str(&format!(" approved by [{}]", name_ids_in_tql(c, names)));
+    }
+    out
+}
+
+fn operator_set_summary(
+    label: &str,
+    id: Option<&String>,
+    set: Option<&TvcOperatorSetParams>,
+) -> String {
+    match (id, set) {
+        (_, Some(set)) => {
+            let total = set.new_operators.len() + set.existing_operator_ids.len();
+            let members: Vec<String> = set
+                .new_operators
+                .iter()
+                .map(|o| format!("new '{}' {}", o.name, short_key(&o.public_key)))
+                .chain(
+                    set.existing_operator_ids
+                        .iter()
+                        .map(|id| format!("existing {}", short_id(id))),
+                )
+                .collect();
+            format!(
+                "{label} '{}' {}-of-{total}: {}",
+                set.name,
+                set.threshold,
+                members.join(", ")
+            )
+        }
+        (Some(id), None) => format!("{label} existing {}", short_id(id)),
+        (None, None) => format!("{label} none"),
+    }
+}
+
+fn on_off(flag: Option<bool>) -> &'static str {
+    if flag.unwrap_or(false) {
+        "on"
+    } else {
+        "off"
+    }
+}
+
+/// Full values an approver checks against a known-good source, for the
+/// intents whose one-line summary has to shorten them.
+fn intent_details(intent: Option<&intent::Inner>) -> Vec<String> {
+    use intent::Inner;
+    let mut lines = vec![];
+    let mut set_lines = |label: &str, set: Option<&TvcOperatorSetParams>| {
+        if let Some(set) = set {
+            for o in &set.new_operators {
+                lines.push(format!("{label} operator '{}': {}", o.name, o.public_key));
+            }
+            for id in &set.existing_operator_ids {
+                lines.push(format!("{label} existing operator: {id}"));
+            }
+        }
+    };
+    match intent {
+        Some(Inner::CreateTvcAppIntent(i)) => {
+            set_lines("manifest set", i.manifest_set_params.as_ref());
+            set_lines("share set", i.share_set_params.as_ref());
+            if let Some(id) = &i.manifest_set_id {
+                lines.push(format!("manifest set id: {id}"));
+            }
+            if let Some(id) = &i.share_set_id {
+                lines.push(format!("share set id: {id}"));
+            }
+            lines.push(format!("quorum public key: {}", i.quorum_public_key));
+        }
+        Some(Inner::CreatePolicyIntentV3(p)) => lines.extend(policy_details(p)),
+        Some(Inner::CreatePoliciesIntent(i)) => i
+            .policies
+            .iter()
+            .for_each(|p| lines.extend(policy_details(p))),
+        _ => {}
+    }
+    lines
+}
+
+fn policy_details(p: &CreatePolicyIntentV3) -> Vec<String> {
+    vec![
+        format!(
+            "policy '{}' condition: {}",
+            p.policy_name,
+            p.condition.as_deref().unwrap_or("<none>")
+        ),
+        format!(
+            "policy '{}' consensus: {}",
+            p.policy_name,
+            p.consensus.as_deref().unwrap_or("<none>")
+        ),
+    ]
+}
+
 /// Human-readable one-line summary of an activity's intent, e.g. `updates
 /// tag 'protocols-solana' (adds Alice Example)` instead of just
 /// `ACTIVITY_TYPE_UPDATE_USER_TAG`. Explicitly handles the intent variants
@@ -1135,7 +1258,23 @@ fn decode_intent(
             "invites {}",
             i.invitations
                 .iter()
-                .map(|inv| inv.receiver_user_name.clone())
+                .map(|inv| {
+                    let tags: Vec<String> = inv
+                        .receiver_user_tags
+                        .iter()
+                        .map(|t| names.tag(t))
+                        .collect();
+                    format!(
+                        "{} <{}> (tags: {})",
+                        inv.receiver_user_name,
+                        inv.receiver_user_email,
+                        if tags.is_empty() {
+                            "none".to_string()
+                        } else {
+                            tags.join(", ")
+                        }
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -1198,16 +1337,16 @@ fn decode_intent(
                 .join(", ")
         ),
         Some(Inner::CreatePolicyIntentV3(i)) => {
-            format!("creates policy '{}' ({:?})", i.policy_name, i.effect)
+            format!("creates policy {}", policy_summary(i, names))
         }
         Some(Inner::CreatePoliciesIntent(i)) => format!(
             "creates {} policies: {}",
             i.policies.len(),
             i.policies
                 .iter()
-                .map(|p| p.policy_name.clone())
+                .map(|p| policy_summary(p, names))
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join("; ")
         ),
         Some(Inner::CreateTvcDeploymentIntent(i)) => format!(
             "creates deployment for app {} (image {})",
@@ -1294,7 +1433,23 @@ fn decode_intent(
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        Some(Inner::CreateTvcAppIntent(i)) => format!("creates app '{}'", i.name),
+        Some(Inner::CreateTvcAppIntent(i)) => format!(
+            "creates app '{}' ({}; {}; quorum key {}; egress {}; debug deployments {})",
+            i.name,
+            operator_set_summary(
+                "manifest set",
+                i.manifest_set_id.as_ref(),
+                i.manifest_set_params.as_ref()
+            ),
+            operator_set_summary(
+                "share set",
+                i.share_set_id.as_ref(),
+                i.share_set_params.as_ref()
+            ),
+            short_key(&i.quorum_public_key),
+            on_off(i.enable_egress),
+            on_off(i.enable_debug_mode_deployments),
+        ),
         Some(Inner::UpdateOrganizationNameIntent(i)) => {
             format!("renames org to '{}'", i.organization_name)
         }
@@ -2224,6 +2379,14 @@ pub fn view_activity(args: &ActivityIdArgs) -> Result<()> {
             &names,
         );
         println!("summary:     {summary}");
+        let details = intent_details(activity.intent.as_ref().and_then(|i| i.inner.as_ref()));
+        if !details.is_empty() {
+            println!();
+            println!("details:");
+            for line in details {
+                println!("  {line}");
+            }
+        }
 
         if !activity.votes.is_empty() {
             println!();
@@ -2296,7 +2459,10 @@ mod tests {
     use serde::Deserialize;
     use std::io::Write;
     use tempfile::NamedTempFile;
-    use turnkey_client::generated::{DeleteUsersIntent, UpdateRootQuorumIntent, UpdateUserIntent};
+    use turnkey_client::generated::{
+        CreateTvcAppIntent, DeleteUsersIntent, TvcOperatorParams, UpdateRootQuorumIntent,
+        UpdateUserIntent,
+    };
 
     fn invite_args(file: Option<&str>, user_name: Option<&str>, email: Option<&str>) -> InviteArgs {
         InviteArgs {
@@ -3140,6 +3306,94 @@ mod tests {
     fn decode_intent_without_intent_is_bare_type_name() {
         let summary = decode_intent(ActivityType::DeletePolicy, None, &test_names());
         assert_eq!(summary, ActivityType::DeletePolicy.as_str_name());
+    }
+
+    #[test]
+    fn decode_intent_create_tvc_app_shows_sets_keys_and_flags() {
+        let op_key = format!("04aaaaaaaa{}bbbbbbbb", "0".repeat(110));
+        let intent = intent::Inner::CreateTvcAppIntent(CreateTvcAppIntent {
+            name: "parser".to_string(),
+            quorum_public_key: format!("04cccccccc{}dddddddd", "0".repeat(110)),
+            manifest_set_id: None,
+            manifest_set_params: Some(TvcOperatorSetParams {
+                name: "ms".to_string(),
+                new_operators: vec![TvcOperatorParams {
+                    name: "op".to_string(),
+                    public_key: op_key.clone(),
+                }],
+                existing_operator_ids: vec!["abcdef0123456789".to_string()],
+                threshold: 1,
+            }),
+            share_set_id: Some("share-set-id-1".to_string()),
+            share_set_params: None,
+            enable_egress: Some(false),
+            enable_debug_mode_deployments: Some(true),
+        });
+        let summary = decode_intent(ActivityType::CreateTvcApp, Some(&intent), &test_names());
+        assert_eq!(
+            summary,
+            "creates app 'parser' (manifest set 'ms' 1-of-2: new 'op' 04aaaaaa..bbbbbbbb, \
+             existing abcdef01; share set existing share-se; quorum key 04cccccc..dddddddd; \
+             egress off; debug deployments on)"
+        );
+        let details = intent_details(Some(&intent));
+        assert!(
+            details.contains(&format!("manifest set operator 'op': {op_key}")),
+            "{details:?}"
+        );
+        assert!(
+            details
+                .iter()
+                .any(|l| l.starts_with("quorum public key: 04cccccccc")),
+            "{details:?}"
+        );
+    }
+
+    #[test]
+    fn decode_intent_create_policy_names_tags_in_consensus() {
+        let intent = intent::Inner::CreatePolicyIntentV3(CreatePolicyIntentV3 {
+            policy_name: "app managers".to_string(),
+            effect: Effect::Allow,
+            condition: Some("activity.type == 'ACTIVITY_TYPE_CREATE_TVC_APP'".to_string()),
+            consensus: Some("approvers.any(user, user.tags.contains('tag-1'))".to_string()),
+            notes: String::new(),
+        });
+        let summary = decode_intent(ActivityType::CreatePolicyV3, Some(&intent), &test_names());
+        assert_eq!(
+            summary,
+            "creates policy 'app managers' (Allow) when [activity.type == \
+             'ACTIVITY_TYPE_CREATE_TVC_APP'] approved by [approvers.any(user, \
+             user.tags.contains(tag:'protocols-solana'))]"
+        );
+        let details = intent_details(Some(&intent));
+        assert!(
+            details
+                .iter()
+                .any(|l| l.ends_with("user.tags.contains('tag-1'))")),
+            "{details:?}"
+        );
+    }
+
+    #[test]
+    fn decode_intent_create_invitations_shows_email_and_tags() {
+        let intent = intent::Inner::CreateInvitationsIntent(CreateInvitationsIntent {
+            invitations: vec![InvitationParams {
+                receiver_user_name: "Bob".to_string(),
+                receiver_user_email: "bob@example.com".to_string(),
+                receiver_user_tags: vec!["tag-1".to_string()],
+                access_type: AccessType::Web,
+                sender_user_id: String::new(),
+            }],
+        });
+        let summary = decode_intent(
+            ActivityType::CreateInvitations,
+            Some(&intent),
+            &test_names(),
+        );
+        assert_eq!(
+            summary,
+            "invites Bob <bob@example.com> (tags: protocols-solana)"
+        );
     }
 
     #[test]

@@ -43,6 +43,12 @@ Before you approve anything:
   shown only by size (`{N field(s)}`, `[N item(s)]`). Use
   `$B view-activity --activity-id <id> --org <alias>` for one activity's votes
   so far, and `$B list-activities --json ...` for the full raw intent.
+- **App and policy summaries carry what you check.** `CREATE_TVC_APP` shows
+  both operator sets (threshold, members, keys shortened to their first and
+  last 8 hex chars), the quorum key, and the egress and debug flags.
+  `CREATE_POLICY`/`CREATE_POLICIES` show the condition and consensus, with
+  quoted tag and user ids named. `view-activity` adds a `details:` block with
+  the full keys and the raw TQL, to compare against the org's existing apps.
 
 ### Upgrading `turnkey_client`
 
